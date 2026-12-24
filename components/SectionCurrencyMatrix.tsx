@@ -1,17 +1,16 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   TrendingUp,
   TrendingDown,
   Globe2,
   Copy,
   Check,
-  Calculator,
+  AlertCircle,
   Search,
-  ArrowRightLeft,
-  DollarSign,
-  Filter,
+  X,
+  ArrowUpRight,
 } from 'lucide-react';
 import { PopularCurrency } from '@/lib/types';
 import { formatForeignRate, formatRateVND } from '@/lib/rate-service';
@@ -24,6 +23,23 @@ interface SectionCurrencyMatrixProps {
   baseFlag?: string;
   quoteFlag?: string;
   onCurrencyChange?: (from: string, to: string) => void;
+}
+
+const HIGH_DENOM = new Set(['VND', 'IDR', 'KRW']);
+
+function formatMatrixRate(value: number, code: string): string {
+  if (!Number.isFinite(value) || value === 0) return '0.00';
+  if (HIGH_DENOM.has(code)) return formatRateVND(value);
+  if (value < 0.001) return value.toFixed(6);
+  if (value < 0.1) return value.toFixed(4);
+  return formatForeignRate(value);
+}
+
+function formatUsdParity(value: number): string {
+  if (!Number.isFinite(value) || value === 0) return '$0.00';
+  if (value < 0.001) return `$${value.toFixed(6)}`;
+  if (value < 0.01) return `$${value.toFixed(5)}`;
+  return `$${value.toFixed(4)}`;
 }
 
 export function SectionCurrencyMatrix({
@@ -40,382 +56,562 @@ export function SectionCurrencyMatrix({
   const quoteCode = controlledQuoteCode;
 
   const isVND = baseCode === 'VND';
-  const isHighDenom = isVND || baseCode === 'IDR' || baseCode === 'KRW';
+  const isHighDenom = HIGH_DENOM.has(baseCode);
   const [prevBaseCode, setPrevBaseCode] = useState<string>(baseCode);
-  const [calcAmount, setCalcAmount] = useState<string>(isVND ? '100000' : isHighDenom ? '1000000' : '100');
-  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [calcAmount, setCalcAmount] = useState<string>(
+    isVND ? '100000' : isHighDenom ? '1000000' : '100'
+  );
+  const [copyStatus, setCopyStatus] = useState<{ code: string; state: 'copied' | 'error' } | null>(
+    null
+  );
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
+  const [searchQuery, setSearchQuery] = useState<string>('');
 
   if (prevBaseCode !== baseCode) {
     setPrevBaseCode(baseCode);
-    setCalcAmount(isVND ? '100000' : prevBaseCode === 'VND' ? '100' : calcAmount);
+    if (isVND) {
+      setCalcAmount('100000');
+    } else if (prevBaseCode === 'VND') {
+      setCalcAmount('100');
+    }
   }
 
-  const numAmount = parseFloat(calcAmount.replace(/,/g, '')) || 0;
+  const parsedAmount = parseFloat(calcAmount.replace(/,/g, '').trim());
+  const numAmount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : 0;
 
-  // Complete list including MYR and VND for matrix calculations
-  const allCurrenciesWithLocal: PopularCurrency[] = [
-    {
+  // Derive USD/MYR consistently from active feed
+  const usdToMyr = useMemo(() => {
+    const usdEntry = popularCurrencies.find((c) => c.code === 'USD');
+    return usdEntry && usdEntry.rateToMYR > 0 ? usdEntry.rateToMYR : 4.425;
+  }, [popularCurrencies]);
+
+  const allCurrenciesWithLocal: PopularCurrency[] = useMemo(() => {
+    const map = new Map<string, PopularCurrency>();
+
+    map.set('MYR', {
       code: 'MYR',
       name: 'Malaysian Ringgit',
       symbol: 'RM',
       flag: '🇲🇾',
-      rateToUSD: 1 / 4.425,
+      rateToUSD: 1 / usdToMyr,
       rateToMYR: 1.0,
       rateToVND: liveMYRtoVND,
-      change24hPct: 0.05,
-      category: 'Major',
-    },
-    {
+      change24hPct: 0.0,
+      category: 'Regional ASEAN',
+    });
+
+    map.set('VND', {
       code: 'VND',
       name: 'Vietnamese Dong',
       symbol: '₫',
       flag: '🇻🇳',
-      rateToUSD: 1 / (4.425 * liveMYRtoVND),
+      rateToUSD: 1 / (usdToMyr * liveMYRtoVND),
       rateToMYR: 1 / liveMYRtoVND,
       rateToVND: 1.0,
-      change24hPct: -0.05,
-      category: 'Major',
-    },
-    ...popularCurrencies,
-  ];
+      change24hPct: 0.0,
+      category: 'Regional ASEAN',
+    });
 
-  // Selected base and quote currency details
+    popularCurrencies.forEach((c) => {
+      if (c.code !== 'MYR' && c.code !== 'VND') {
+        map.set(c.code, c);
+      }
+    });
+
+    return Array.from(map.values());
+  }, [popularCurrencies, liveMYRtoVND, usdToMyr]);
+
   const baseCurrency =
     allCurrenciesWithLocal.find((c) => c.code === baseCode) || allCurrenciesWithLocal[0];
   const quoteCurrency =
     allCurrenciesWithLocal.find((c) => c.code === quoteCode) || allCurrenciesWithLocal[1];
 
-  // Calculate cross rate from Base to Target
   const getCrossRate = (target: PopularCurrency) => {
     if (target.code === baseCurrency.code) return 1.0;
+    if (!target.rateToUSD) return 0;
     return baseCurrency.rateToUSD / target.rateToUSD;
   };
 
   const handleBaseCodeChange = (newBase: string) => {
     setInternalBaseCode(newBase);
     if (onCurrencyChange) {
-      onCurrencyChange(newBase, quoteCode);
+      const nextQuote = newBase === quoteCode ? baseCode : quoteCode;
+      onCurrencyChange(newBase, nextQuote);
     }
   };
 
-  const handleCopy = (code: string, valueStr: string) => {
-    navigator.clipboard.writeText(valueStr);
-    setCopiedCode(code);
-    setTimeout(() => setCopiedCode(null), 2000);
+  const handleSelectPairFromRow = (rowCode: string) => {
+    const nextQuote = rowCode === quoteCode ? baseCode : quoteCode;
+    if (onCurrencyChange) {
+      onCurrencyChange(rowCode, nextQuote);
+      const top = document.getElementById('section-1');
+      if (top) top.scrollIntoView({ behavior: 'smooth' });
+    }
   };
 
-  // Filter list
+  const handleCopy = async (code: string, valueStr: string) => {
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        throw new Error('Clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(valueStr);
+      setCopyStatus({ code, state: 'copied' });
+      setTimeout(() => setCopyStatus((prev) => (prev?.code === code ? null : prev)), 2000);
+    } catch {
+      setCopyStatus({ code, state: 'error' });
+      setTimeout(() => setCopyStatus((prev) => (prev?.code === code ? null : prev)), 2400);
+    }
+  };
+
+  const q = searchQuery.trim().toLowerCase();
+
+  const matchesSearch = (c: PopularCurrency) =>
+    !q ||
+    c.code.toLowerCase().includes(q) ||
+    c.name.toLowerCase().includes(q) ||
+    c.category.toLowerCase().includes(q);
+
   const filteredCurrencies = popularCurrencies.filter((c) => {
-    if (categoryFilter === 'All') return true;
-    return c.category === categoryFilter;
+    const catOk = categoryFilter === 'All' || c.category === categoryFilter;
+    return catOk && matchesSearch(c);
   });
 
+  const multiConverterRows = allCurrenciesWithLocal.filter(
+    (c) => c.code !== baseCode && matchesSearch(c)
+  );
+
+  // Live benchmark anchor cards computed directly from active currencies
+  const benchmarkAnchors = useMemo(() => {
+    const codes = [
+      { code: 'USD', label: 'USD Benchmark', sym: '$1' },
+      { code: 'SGD', label: 'SGD ASEAN Anchor', sym: 'S$1' },
+      { code: 'CNY', label: 'CNY Trade Corridor', sym: '¥1' },
+    ];
+    return codes
+      .map((item) => {
+        const entry = allCurrenciesWithLocal.find((c) => c.code === item.code);
+        if (!entry || !baseCurrency.rateToUSD || !quoteCurrency.rateToUSD) return null;
+        return {
+          ...item,
+          inBase: entry.rateToUSD / baseCurrency.rateToUSD,
+          inQuote: entry.rateToUSD / quoteCurrency.rateToUSD,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [allCurrenciesWithLocal, baseCurrency, quoteCurrency]);
+
+  const presets = isVND
+    ? [100000, 500000, 1000000, 5000000]
+    : isHighDenom
+    ? [500000, 1000000, 2500000, 5000000]
+    : [50, 100, 500, 1000];
+
   return (
-    <div
-      className="w-full h-full max-h-[90vh] flex flex-col justify-between py-2 sm:py-3 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto space-y-2"
-    >
-      {/* Section Header & Styled Line */}
-      <div className="space-y-1.5 flex-shrink-0">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-xl bg-purple-600 text-white flex items-center justify-center shadow-xs ring-4 ring-purple-500/10 flex-shrink-0">
-              <Globe2 className="w-3.5 h-3.5" />
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-sm sm:text-base font-extrabold text-slate-900 tracking-tight font-heading">
-                Global Forex Cross Matrix & Multi-Currency ({baseFlag} {baseCode} / {quoteFlag} {quoteCode})
-              </h2>
-              <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200/80 uppercase tracking-wider font-heading">
-                Live Rates
-              </span>
-            </div>
-          </div>
-          <span className="text-[10px] sm:text-[11px] text-slate-500 font-mono hidden sm:inline bg-slate-100/80 px-2.5 py-0.5 rounded-lg border border-slate-200/80">
-            Active: {baseCode} ➔ {quoteCode}
-          </span>
+    <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-5">
+      {/* Section Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3 border-b border-[var(--border-hairline)]">
+        <div>
+          <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--accent)]">
+            04 · Cross-Currency Matrix
+          </p>
+          <h2 className="text-xl sm:text-2xl font-bold font-heading text-[var(--ink)] mt-0.5">
+            Global &amp; ASEAN Rates vs. {baseFlag} {baseCode} / {quoteFlag} {quoteCode}
+          </h2>
         </div>
-        {/* Soft Rounded Divider Line */}
-        <div className="h-[2px] w-full bg-gradient-to-r from-purple-500 via-purple-200/70 to-slate-200/40 rounded-full" />
+
+        {/* Shared Currency Search */}
+        <div className="relative w-full sm:w-64">
+          <Search
+            className="w-4 h-4 text-[var(--ink-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+            aria-hidden="true"
+          />
+          <label htmlFor="input-matrix-search" className="sr-only">
+            Search currencies by code, name, or region
+          </label>
+          <input
+            id="input-matrix-search"
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter currency (e.g. SGD, Yen)"
+            className="w-full min-h-[44px] sm:min-h-[36px] pl-9 pr-9 py-1.5 rounded-xl bg-[var(--surface)] border border-[var(--border-strong)] text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear currency search"
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-[var(--ink-muted)] hover:text-[var(--ink)] absolute right-1 top-1/2 -translate-y-1/2 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Main Container Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 sm:gap-3.5 flex-1 items-stretch min-h-0">
-        {/* Left Column: Universal Multi-Currency Quick Converter (5 Cols) */}
-        <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-3 sm:p-3.5 shadow-sm flex flex-col justify-between min-h-0 space-y-2">
-          <div className="flex flex-col min-h-0 flex-1">
-            {/* Header */}
-            <div className="flex items-center justify-between pb-1.5 border-b border-slate-100 flex-shrink-0">
-              <div className="flex items-center gap-2">
-                <div className="w-5 h-5 rounded-md bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold text-xs">
-                  <Calculator className="w-3 h-3" />
-                </div>
-                <div>
-                  <h3 className="text-xs sm:text-sm font-bold text-slate-800">Universal FX Multi-Converter</h3>
-                  <p className="text-[10px] text-slate-500">Calculate simultaneous cross conversions from {baseCode}</p>
-                </div>
-              </div>
+      {/* Main 2-Column Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Left: Multi-Currency Simultaneous Converter */}
+        <div className="lg:col-span-5 bg-[var(--surface)] rounded-2xl border border-[var(--border-hairline)] p-4 sm:p-5 shadow-xs space-y-3.5">
+          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--border-hairline)]">
+            <div>
+              <h3 className="text-sm font-bold font-heading text-[var(--ink)]">
+                Simultaneous Converter
+              </h3>
+              <p className="text-xs text-[var(--ink-muted)]">
+                Click any row to copy converted value
+              </p>
             </div>
+            <Globe2 className="w-4 h-4 text-[var(--accent)] shrink-0" aria-hidden="true" />
+          </div>
 
-            {/* Base Currency & Amount Input */}
-            <div className="space-y-1.5 pt-1.5 flex-shrink-0">
-              <div className="bg-slate-50 rounded-xl p-2 sm:p-2.5 border border-slate-200 focus-within:border-indigo-500 focus-within:bg-white transition">
-                <div className="flex items-center justify-between text-[10px] sm:text-[11px] text-slate-500 mb-0.5">
-                  <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                    Source Currency & Amount
-                  </span>
-                  <span className="font-semibold text-slate-700 text-[10px] sm:text-[11px] truncate max-w-[130px]">{baseCurrency.name}</span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
-                    value={calcAmount}
-                    onChange={(e) => setCalcAmount(e.target.value)}
-                    id="input-matrix-calc-amount"
-                    className="w-full bg-transparent text-base sm:text-lg font-mono font-bold text-slate-900 focus:outline-none"
-                    placeholder="100"
-                  />
-                  <select
-                    value={baseCode}
-                    onChange={(e) => handleBaseCodeChange(e.target.value)}
-                    className="bg-white border border-slate-200 text-slate-800 font-bold font-mono text-[10px] sm:text-[11px] px-2 py-1 rounded-md shadow-xs focus:outline-none focus:border-indigo-500 cursor-pointer"
-                  >
-                    <option value="MYR">🇲🇾 MYR</option>
-                    <option value="VND">🇻🇳 VND</option>
-                    <option value="USD">🇺🇸 USD</option>
-                    <option value="EUR">🇪🇺 EUR</option>
-                    <option value="SGD">🇸🇬 SGD</option>
-                    <option value="CNY">🇨🇳 CNY (RMB)</option>
-                    <option value="JPY">🇯🇵 JPY</option>
-                    <option value="GBP">🇬🇧 GBP</option>
-                    <option value="AUD">🇦🇺 AUD</option>
-                    <option value="THB">🇹🇭 THB</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Quick Amount Presets */}
-              <div className="flex flex-wrap gap-1">
-                {(isVND ? [100000, 200000, 500000, 1000000, 5000000] : isHighDenom ? [100000, 500000, 1000000, 2500000, 5000000] : [50, 100, 500, 1000, 5000]).map((v) => (
-                  <button
-                    key={v}
-                    onClick={() => setCalcAmount(v.toString())}
-                    className="px-1.5 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-[10px] font-mono font-medium text-slate-700 transition cursor-pointer border border-slate-200"
-                  >
-                    {v.toLocaleString()} {baseCode}
-                  </button>
+          <div className="bg-[var(--well)] rounded-xl p-3 border border-[var(--border-strong)] space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <label
+                htmlFor="input-matrix-calc-amount"
+                className="font-semibold uppercase tracking-wide text-[var(--ink-muted)]"
+              >
+                Base Amount
+              </label>
+              <span className="font-medium text-[var(--ink-secondary)]">{baseCurrency.name}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="input-matrix-calc-amount"
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="any"
+                value={calcAmount}
+                onChange={(e) => setCalcAmount(e.target.value)}
+                placeholder="0"
+                className="w-full min-w-0 bg-transparent text-xl font-mono font-bold text-[var(--ink)] tabular-nums focus:outline-none"
+              />
+              <label htmlFor="select-matrix-base" className="sr-only">
+                Base currency
+              </label>
+              <select
+                id="select-matrix-base"
+                value={baseCode}
+                onChange={(e) => handleBaseCodeChange(e.target.value)}
+                className="min-h-[44px] sm:min-h-[34px] bg-white border border-[var(--border-strong)] text-[var(--ink)] font-bold font-mono text-xs px-2.5 py-1 rounded-lg cursor-pointer shrink-0"
+              >
+                {allCurrenciesWithLocal.map((c) => (
+                  <option key={`mb-${c.code}`} value={c.code}>
+                    {c.flag} {c.code}
+                  </option>
                 ))}
-              </div>
-            </div>
-
-            {/* Instant Multi-Currency Result Grid */}
-            <div className="mt-1 space-y-0.5 flex-1 min-h-0 overflow-y-auto pr-0.5 no-scrollbar">
-              {allCurrenciesWithLocal
-                .filter((c) => c.code !== baseCode)
-                .map((cur) => {
-                  const crossRate = getCrossRate(cur);
-                  const converted = numAmount * crossRate;
-                  const isLargeDenom = cur.code === 'VND' || cur.code === 'IDR' || cur.code === 'KRW';
-                  const formattedVal = isLargeDenom
-                    ? `${Math.round(converted).toLocaleString()} ${cur.symbol || cur.code}`
-                    : `${cur.symbol} ${formatForeignRate(converted)}`;
-
-                  const isCopied = copiedCode === cur.code;
-
-                  return (
-                    <div
-                      key={cur.code}
-                      onClick={() => handleCopy(cur.code, formattedVal)}
-                      className="px-2 py-1 rounded-md bg-slate-50 hover:bg-indigo-50/50 border border-slate-200/80 hover:border-indigo-200 flex items-center justify-between transition-all cursor-pointer group"
-                      title="Click to copy value"
-                    >
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-xs shrink-0">{cur.flag}</span>
-                        <div className="min-w-0">
-                          <div className="font-bold text-slate-900 text-[10px] flex items-center gap-1 leading-tight">
-                            <span>{cur.code}</span>
-                            <span className="text-[8.5px] text-slate-400 font-normal truncate max-w-[80px] sm:max-w-[100px]">
-                              {cur.name}
-                            </span>
-                          </div>
-                          <span className="text-[8.5px] text-slate-400 font-mono leading-none block">
-                            1 {baseCode} = {isLargeDenom ? formatRateVND(crossRate) : formatForeignRate(crossRate)} {cur.code}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1 shrink-0 ml-1">
-                        <span className="text-[11px] font-bold font-mono text-indigo-700 group-hover:text-indigo-900">
-                          {formattedVal}
-                        </span>
-                        <div className="text-slate-400 group-hover:text-indigo-600">
-                          {isCopied ? <Check className="w-2.5 h-2.5 text-emerald-600" /> : <Copy className="w-2.5 h-2.5 opacity-0 group-hover:opacity-100 transition" />}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
+              </select>
             </div>
           </div>
 
-          <div className="text-[9px] text-slate-400 pt-1.5 border-t border-slate-100 flex items-center justify-between flex-shrink-0">
-            <span>Click any row to copy value</span>
-            <span className="font-mono">Realtime FX</span>
+          <div className="flex flex-wrap gap-1.5">
+            {presets.map((v) => (
+              <button
+                key={v}
+                type="button"
+                onClick={() => setCalcAmount(String(v))}
+                className={`min-h-[36px] sm:min-h-[28px] px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold border transition-colors cursor-pointer tabular-nums ${
+                  numAmount === v
+                    ? 'bg-[var(--accent)] text-white border-[var(--accent)]'
+                    : 'bg-[var(--well)] text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:bg-[var(--surface)]'
+                }`}
+              >
+                {v >= 1000000 ? `${v / 1000000}M` : v.toLocaleString('en-US')} {baseCode}
+              </button>
+            ))}
+          </div>
+
+          {/* Scrollable Copyable Rows */}
+          <div className="space-y-1.5 max-h-[380px] overflow-y-auto pr-1">
+            {multiConverterRows.length === 0 ? (
+              <p className="text-xs text-[var(--ink-muted)] text-center py-6">
+                No currencies match &ldquo;{searchQuery}&rdquo;.
+              </p>
+            ) : (
+              multiConverterRows.map((cur) => {
+                const cross = getCrossRate(cur);
+                const converted = numAmount * cross;
+                const isLarge = HIGH_DENOM.has(cur.code);
+                const formattedVal = isLarge
+                  ? `${Math.round(converted).toLocaleString('en-US')} ${cur.symbol || cur.code}`
+                  : `${cur.symbol} ${converted.toLocaleString('en-US', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}`;
+                const rowCopy = copyStatus?.code === cur.code ? copyStatus.state : null;
+
+                return (
+                  <button
+                    key={cur.code}
+                    type="button"
+                    onClick={() => handleCopy(cur.code, formattedVal)}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[var(--well)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] hover:border-[var(--accent-border)] flex items-center justify-between gap-2 transition-colors cursor-pointer text-left"
+                    aria-label={`Copy ${formattedVal} (${cur.name})`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-base shrink-0" aria-hidden="true">
+                        {cur.flag}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="font-bold text-[var(--ink)] text-xs flex items-center gap-1.5">
+                          <span className="font-mono">{cur.code}</span>
+                          <span className="text-[11px] text-[var(--ink-muted)] font-normal truncate">
+                            {cur.name}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-[var(--ink-muted)] font-mono tabular-nums">
+                          1 {baseCode} = {formatMatrixRate(cross, cur.code)} {cur.code}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0 font-mono tabular-nums">
+                      <span className="text-xs font-bold text-[var(--ink)]">{formattedVal}</span>
+                      {rowCopy === 'copied' ? (
+                        <Check className="w-3.5 h-3.5 text-[var(--gain)]" aria-hidden="true" />
+                      ) : rowCopy === 'error' ? (
+                        <AlertCircle className="w-3.5 h-3.5 text-[var(--loss)]" aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
 
-        {/* Right Column: Interactive FX Cross Matrix Table (7 Cols) */}
-        <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-3 sm:p-3.5 shadow-sm space-y-2 flex flex-col justify-between min-h-0">
-          <div className="flex flex-col min-h-0 flex-1">
-            {/* Table Header & Filters */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 pb-1.5 border-b border-slate-100 flex-shrink-0">
-              <div>
-                <h3 className="text-xs sm:text-sm font-bold text-slate-800 flex items-center gap-1.5">
-                  <Globe2 className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>Popular World & ASEAN Currencies Matrix</span>
-                </h3>
-                <p className="text-[10px] text-slate-500">Live exchange rates paired with {baseCode}, {quoteCode}, and USD</p>
-              </div>
-
-              {/* Category Filter */}
-              <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[10px]">
-                {['All', 'Major', 'Regional ASEAN', 'East Asia'].map((cat) => (
-                  <button
-                    key={cat}
-                    onClick={() => setCategoryFilter(cat)}
-                    className={`px-1.5 sm:px-2 py-0.5 rounded font-medium transition cursor-pointer ${
-                      categoryFilter === cat
-                        ? 'bg-white text-indigo-600 shadow-xs font-bold'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
+        {/* Right: Cross Matrix Table + Live Benchmark Cards */}
+        <div className="lg:col-span-7 bg-[var(--surface)] rounded-2xl border border-[var(--border-hairline)] p-4 sm:p-5 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-[var(--border-hairline)]">
+            <div>
+              <h3 className="text-sm font-bold font-heading text-[var(--ink)]">
+                World &amp; ASEAN Cross Matrix
+              </h3>
+              <p className="text-xs text-[var(--ink-muted)]">
+                1 unit quoted in {baseCode}, {quoteCode}, and USD
+              </p>
             </div>
 
-            {/* Matrix Table */}
-            <div className="overflow-x-auto overflow-y-auto flex-1 min-h-0 no-scrollbar pb-0">
-              <table className="w-full text-left border-collapse text-[10px] sm:text-[11px]">
-                <thead className="sticky top-0 z-10 bg-slate-50 shadow-xs">
-                  <tr className="border-b border-slate-200 text-slate-500 font-bold uppercase tracking-wider text-[9px]">
-                    <th className="py-1.5 px-2">Currency</th>
-                    <th className="py-1.5 px-2">In {baseCode} ({baseCurrency.symbol || baseCode})</th>
-                    <th className="py-1.5 px-2">In {quoteCode} ({quoteCurrency.symbol || quoteCode})</th>
-                    <th className="py-1.5 px-2">In USD ($)</th>
-                    <th className="py-1.5 px-2 text-right">24h Change</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-normal font-mono">
-                  {filteredCurrencies.map((cur) => {
-                    const isPos = cur.change24hPct >= 0;
-                    // Rate of 1 cur in Base
-                    const curInBase = cur.rateToUSD / (baseCurrency.rateToUSD || 1);
-                    // Rate of 1 cur in Quote
-                    const curInQuote = cur.rateToUSD / (quoteCurrency.rateToUSD || 1);
+            <div
+              className="flex flex-wrap items-center gap-1 bg-[var(--well)] p-1 rounded-xl border border-[var(--border-hairline)]"
+              role="group"
+              aria-label="Filter currencies by region"
+            >
+              {['All', 'Major', 'Regional ASEAN', 'East Asia'].map((cat) => {
+                const active = categoryFilter === cat;
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setCategoryFilter(cat)}
+                    aria-pressed={active}
+                    className={`min-h-[36px] sm:min-h-[30px] px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-white text-[var(--accent)] shadow-xs'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {cat === 'Regional ASEAN' ? 'ASEAN' : cat}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
-                    const isQuoteLarge = quoteCode === 'VND' || quoteCode === 'IDR' || quoteCode === 'KRW';
-                    const isBaseLarge = baseCode === 'VND' || baseCode === 'IDR' || baseCode === 'KRW';
+          {filteredCurrencies.length === 0 ? (
+            <div className="p-8 rounded-xl bg-[var(--well)] border border-dashed border-[var(--border-strong)] text-center space-y-2">
+              <p className="text-sm font-semibold text-[var(--ink)]">No matching currencies</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setCategoryFilter('All');
+                  setSearchQuery('');
+                }}
+                className="min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-lg bg-[var(--accent)] text-white text-xs font-semibold cursor-pointer"
+              >
+                Reset filters
+              </button>
+            </div>
+          ) : (
+            <>
+              {/* Desktop & Tablet Table */}
+              <div className="hidden sm:block overflow-x-auto max-h-[380px] overflow-y-auto border border-[var(--border-hairline)] rounded-xl">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 z-10 bg-[var(--well)] border-b border-[var(--border-hairline)]">
+                    <tr className="text-[var(--ink-muted)] font-semibold uppercase tracking-wider text-[11px]">
+                      <th className="py-2.5 px-3">Currency</th>
+                      <th className="py-2.5 px-3 text-right">In {baseCode}</th>
+                      <th className="py-2.5 px-3 text-right">In {quoteCode}</th>
+                      <th className="py-2.5 px-3 text-right">In USD</th>
+                      <th className="py-2.5 px-3 text-right">24h</th>
+                      <th className="py-2.5 px-3 text-right">Pair</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)] font-mono tabular-nums">
+                    {filteredCurrencies.map((cur) => {
+                      const isPos = cur.change24hPct >= 0;
+                      const curInBase =
+                        baseCurrency.rateToUSD > 0 ? cur.rateToUSD / baseCurrency.rateToUSD : 0;
+                      const curInQuote =
+                        quoteCurrency.rateToUSD > 0 ? cur.rateToUSD / quoteCurrency.rateToUSD : 0;
 
-                    return (
-                      <tr key={cur.code} className="hover:bg-slate-50/80 transition-colors">
-                        {/* Currency Code & Name */}
-                        <td className="py-1 px-2 font-sans">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs sm:text-sm">{cur.flag}</span>
-                            <div>
-                              <div className="font-bold text-slate-900 text-[10px] sm:text-[11px]">{cur.code}</div>
-                              <span className="text-[8.5px] text-slate-400 block font-normal leading-tight">{cur.name}</span>
+                      return (
+                        <tr key={cur.code} className="hover:bg-[var(--well)]/60 transition-colors">
+                          <td className="py-2.5 px-3 font-sans">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm shrink-0" aria-hidden="true">
+                                {cur.flag}
+                              </span>
+                              <div>
+                                <span className="font-mono font-bold text-[var(--ink)] block">
+                                  {cur.code}
+                                </span>
+                                <span className="text-[11px] text-[var(--ink-muted)] block leading-tight">
+                                  {cur.name}
+                                </span>
+                              </div>
                             </div>
-                          </div>
-                        </td>
-
-                        {/* In Base Currency */}
-                        <td className="py-1 px-2">
-                          <div className="font-bold text-slate-800 text-[10px] sm:text-[11px]">
-                            {isBaseLarge ? formatRateVND(curInBase) : formatForeignRate(curInBase)}
-                          </div>
-                          <span className="text-[8.5px] text-slate-400 font-sans">
-                            1 {cur.code} in {baseCode}
-                          </span>
-                        </td>
-
-                        {/* In Quote Currency */}
-                        <td className="py-1 px-2">
-                          <div className="font-bold text-indigo-600 text-[10px] sm:text-[11px]">
-                            {isQuoteLarge ? formatRateVND(curInQuote) : formatForeignRate(curInQuote)}
-                          </div>
-                          <span className="text-[8.5px] text-slate-400 font-sans">
-                            1 {cur.code} in {quoteCode}
-                          </span>
-                        </td>
-
-                        {/* In USD */}
-                        <td className="py-1 px-2">
-                          <div className="font-semibold text-slate-700 text-[10px] sm:text-[11px]">
-                            ${cur.rateToUSD.toFixed(4)}
-                          </div>
-                          <span className="text-[8.5px] text-slate-400 font-sans">USD parity</span>
-                        </td>
-
-                        {/* 24h Change */}
-                        <td className="py-1 px-2 text-right">
-                          <span
-                            className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded font-bold text-[9px] ${
-                              isPos
-                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                : 'bg-rose-50 text-rose-700 border border-rose-200'
-                            }`}
-                          >
-                            {isPos ? <TrendingUp className="w-2.5 h-2.5" /> : <TrendingDown className="w-2.5 h-2.5" />}
-                            <span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-semibold text-[var(--ink)] whitespace-nowrap">
+                            {formatMatrixRate(curInBase, baseCode)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-semibold text-[var(--accent)] whitespace-nowrap">
+                            {formatMatrixRate(curInQuote, quoteCode)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-[var(--ink-secondary)] whitespace-nowrap">
+                            {formatUsdParity(cur.rateToUSD)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border ${
+                                isPos
+                                  ? 'bg-[var(--gain-soft)] text-[var(--gain)] border-[var(--gain-border)]'
+                                  : 'bg-[var(--loss-soft)] text-[var(--loss)] border-[var(--loss-border)]'
+                              }`}
+                            >
+                              {isPos ? (
+                                <TrendingUp className="w-3 h-3" aria-hidden="true" />
+                              ) : (
+                                <TrendingDown className="w-3 h-3" aria-hidden="true" />
+                              )}
                               {isPos ? '+' : ''}
                               {cur.change24hPct.toFixed(2)}%
                             </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectPairFromRow(cur.code)}
+                              className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md bg-[var(--well)] hover:bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--border-hairline)] hover:border-[var(--accent-border)] font-sans text-[11px] font-semibold cursor-pointer"
+                              title={`Load ${cur.code}/${cur.code === quoteCode ? baseCode : quoteCode} in converter`}
+                            >
+                              <span>Use</span>
+                              <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Mobile Card List (Zero Horizontal Clipping) */}
+              <div className="sm:hidden space-y-2.5 max-h-[440px] overflow-y-auto pr-0.5">
+                {filteredCurrencies.map((cur) => {
+                  const isPos = cur.change24hPct >= 0;
+                  const curInBase =
+                    baseCurrency.rateToUSD > 0 ? cur.rateToUSD / baseCurrency.rateToUSD : 0;
+                  const curInQuote =
+                    quoteCurrency.rateToUSD > 0 ? cur.rateToUSD / quoteCurrency.rateToUSD : 0;
+
+                  return (
+                    <div
+                      key={`mob-m-${cur.code}`}
+                      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--well)]/60 p-3 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-base shrink-0" aria-hidden="true">
+                            {cur.flag}
                           </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
+                          <div className="min-w-0">
+                            <span className="font-mono font-bold text-xs text-[var(--ink)] block">
+                              {cur.code}
+                            </span>
+                            <span className="text-[11px] text-[var(--ink-muted)] block truncate">
+                              {cur.name}
+                            </span>
+                          </div>
+                        </div>
+                        <span
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold border shrink-0 ${
+                            isPos
+                              ? 'bg-[var(--gain-soft)] text-[var(--gain)] border-[var(--gain-border)]'
+                              : 'bg-[var(--loss-soft)] text-[var(--loss)] border-[var(--loss-border)]'
+                          }`}
+                        >
+                          {isPos ? (
+                            <TrendingUp className="w-3 h-3" aria-hidden="true" />
+                          ) : (
+                            <TrendingDown className="w-3 h-3" aria-hidden="true" />
+                          )}
+                          {isPos ? '+' : ''}
+                          {cur.change24hPct.toFixed(2)}%
+                        </span>
+                      </div>
 
-          {/* Key Currency Takeaway Cards */}
-          <div className="pt-1.5 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-xs flex-shrink-0">
-            <div className="p-1.5 sm:p-2 rounded-lg bg-slate-50 border border-slate-200">
-              <span className="text-[8.5px] uppercase font-bold text-slate-400 block">USD Benchmark</span>
-              <span className="font-mono font-bold text-slate-800 block text-[10px] sm:text-[11px] mt-0.5">
-                $1 USD = {formatForeignRate(1 / (baseCurrency.rateToUSD || 1))} {baseCode}
-              </span>
-              <span className="text-[8.5px] text-slate-500 font-mono block">
-                ≈ {quoteCode === 'VND' ? formatRateVND(1 / (quoteCurrency.rateToUSD || 1)) : formatForeignRate(1 / (quoteCurrency.rateToUSD || 1))} {quoteCode}
-              </span>
-            </div>
+                      <dl className="grid grid-cols-3 gap-1.5 text-[11px] font-mono tabular-nums pt-1.5 border-t border-[var(--border-hairline)]">
+                        <div>
+                          <dt className="text-[10px] font-sans text-[var(--ink-muted)]">In {baseCode}</dt>
+                          <dd className="font-bold text-[var(--ink)]">{formatMatrixRate(curInBase, baseCode)}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-[10px] font-sans text-[var(--ink-muted)]">In {quoteCode}</dt>
+                          <dd className="font-bold text-[var(--accent)]">{formatMatrixRate(curInQuote, quoteCode)}</dd>
+                        </div>
+                        <div className="text-right">
+                          <dt className="text-[10px] font-sans text-[var(--ink-muted)]">USD</dt>
+                          <dd className="font-semibold text-[var(--ink-secondary)]">{formatUsdParity(cur.rateToUSD)}</dd>
+                        </div>
+                      </dl>
 
-            <div className="p-1.5 sm:p-2 rounded-lg bg-slate-50 border border-slate-200">
-              <span className="text-[8.5px] uppercase font-bold text-slate-400 block">SGD ASEAN Anchor</span>
-              <span className="font-mono font-bold text-slate-800 block text-[10px] sm:text-[11px] mt-0.5">
-                S$1 SGD = {formatForeignRate((1 / 1.345) / (baseCurrency.rateToUSD || 1))} {baseCode}
-              </span>
-              <span className="text-[8.5px] text-slate-500 font-mono block">
-                ≈ {quoteCode === 'VND' ? formatRateVND((1 / 1.345) / (quoteCurrency.rateToUSD || 1)) : formatForeignRate((1 / 1.345) / (quoteCurrency.rateToUSD || 1))} {quoteCode}
-              </span>
-            </div>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectPairFromRow(cur.code)}
+                        className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-white hover:bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--border-hairline)] font-semibold text-xs inline-flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <span>Load {cur.code}/{cur.code === quoteCode ? baseCode : quoteCode}</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
 
-            <div className="p-1.5 sm:p-2 rounded-lg bg-slate-50 border border-slate-200">
-              <span className="text-[8.5px] uppercase font-bold text-slate-400 block">CNY Trade Corridor</span>
-              <span className="font-mono font-bold text-slate-800 block text-[10px] sm:text-[11px] mt-0.5">
-                ¥1 RMB = {formatForeignRate((1 / 7.24) / (baseCurrency.rateToUSD || 1))} {baseCode}
-              </span>
-              <span className="text-[8.5px] text-slate-500 font-mono block">
-                ≈ {quoteCode === 'VND' ? formatRateVND((1 / 7.24) / (quoteCurrency.rateToUSD || 1)) : formatForeignRate((1 / 7.24) / (quoteCurrency.rateToUSD || 1))} {quoteCode}
-              </span>
-            </div>
+          {/* Live Benchmark Anchors */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-[var(--border-hairline)]">
+            {benchmarkAnchors.map((b) => (
+              <div
+                key={b.code}
+                className="p-3 rounded-xl bg-[var(--well)] border border-[var(--border-hairline)]"
+              >
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-muted)] block">
+                  {b.label}
+                </span>
+                <span className="font-mono font-bold text-[var(--ink)] text-xs mt-1 block tabular-nums">
+                  {b.sym} {b.code} = {formatMatrixRate(b.inBase, baseCode)} {baseCode}
+                </span>
+                <span className="font-mono text-[11px] text-[var(--ink-muted)] block tabular-nums">
+                  ≈ {formatMatrixRate(b.inQuote, quoteCode)} {quoteCode}
+                </span>
+              </div>
+            ))}
           </div>
         </div>
       </div>

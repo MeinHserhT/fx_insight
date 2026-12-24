@@ -7,17 +7,17 @@ import {
   ArrowRightLeft,
   Copy,
   Check,
-  Zap,
+  AlertCircle,
   Banknote,
   Sliders,
   Coffee,
   Utensils,
   Car,
   Hotel,
-  Globe2,
 } from 'lucide-react';
 import { PeriodStats, PopularCurrency } from '@/lib/types';
-import { formatForeignRate, formatInverseRate, formatRateVND } from '@/lib/rate-service';
+import { formatForeignRate, formatRateVND } from '@/lib/rate-service';
+import type { FeedStatus } from '@/components/Header';
 
 interface SectionSpotConverterProps {
   currentRate: number;
@@ -26,11 +26,38 @@ interface SectionSpotConverterProps {
   change24h: number;
   change24hPct: number;
   source: string;
+  feedStatus?: FeedStatus;
+  selectedRangeLabel?: string;
   lastUpdated: string | null;
   popularCurrencies?: PopularCurrency[];
   fromCode?: string;
   toCode?: string;
   onCurrencyChange?: (from: string, to: string) => void;
+}
+
+const HIGH_DENOM_CODES = new Set(['VND', 'IDR', 'KRW']);
+
+function formatPairAmount(value: number, code: string, symbol?: string): string {
+  if (!Number.isFinite(value)) return `0 ${code}`;
+  if (HIGH_DENOM_CODES.has(code)) {
+    return `${Math.round(value).toLocaleString('en-US')} ${code}`;
+  }
+  const formatted = value.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return symbol && symbol !== code ? `${symbol}${formatted} ${code}` : `${formatted} ${code}`;
+}
+
+function formatDisplayRate(rateVal: number, code: string): string {
+  if (!Number.isFinite(rateVal) || rateVal === 0) return '0.00';
+  if (HIGH_DENOM_CODES.has(code)) {
+    return formatRateVND(rateVal);
+  }
+  if (rateVal < 0.01) {
+    return rateVal.toFixed(6);
+  }
+  return formatForeignRate(rateVal);
 }
 
 export function SectionSpotConverter({
@@ -40,13 +67,13 @@ export function SectionSpotConverter({
   change24h,
   change24hPct,
   source,
-  lastUpdated,
+  feedStatus = 'live',
+  selectedRangeLabel = '1Y',
   popularCurrencies = [],
   fromCode: controlledFromCode,
   toCode: controlledToCode,
   onCurrencyChange,
 }: SectionSpotConverterProps) {
-  // Converter currencies: defaults to MYR -> VND on first open or uses controlled props
   const [internalFromCode, setInternalFromCode] = useState<string>('MYR');
   const [internalToCode, setInternalToCode] = useState<string>('VND');
 
@@ -56,619 +83,671 @@ export function SectionSpotConverter({
   const setPair = (f: string, t: string) => {
     setInternalFromCode(f);
     setInternalToCode(t);
-    if (onCurrencyChange) {
-      onCurrencyChange(f, t);
+    if (onCurrencyChange) onCurrencyChange(f, t);
+  };
+
+  const setFromCode = (nextFrom: string) => {
+    if (nextFrom === toCode) {
+      setPair(nextFrom, fromCode);
+    } else {
+      setPair(nextFrom, toCode);
     }
   };
 
-  const setFromCode = (f: string) => {
-    setPair(f, toCode);
-  };
-
-  const setToCode = (t: string) => {
-    setPair(fromCode, t);
+  const setToCode = (nextTo: string) => {
+    if (nextTo === fromCode) {
+      setPair(toCode, nextTo);
+    } else {
+      setPair(fromCode, nextTo);
+    }
   };
 
   const [prevFromCode, setPrevFromCode] = useState<string>(fromCode);
   const [amount, setAmount] = useState<string>(fromCode === 'VND' ? '100000' : '100');
-  const [copied, setCopied] = useState<boolean>(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [spreadFeePct, setSpreadFeePct] = useState<number>(0);
 
   if (prevFromCode !== fromCode) {
     setPrevFromCode(fromCode);
-    setAmount(fromCode === 'VND' ? '100000' : prevFromCode === 'VND' ? '100' : amount);
+    if (fromCode === 'VND') {
+      setAmount('100000');
+    } else if (prevFromCode === 'VND') {
+      setAmount('100');
+    }
   }
 
-  // Spread fee simulator
-  const [spreadFeePct, setSpreadFeePct] = useState<number>(0); // 0% mid-market, 1% ATM, 2.5% card, 4.0% airport
+  // Derive consistent USD/MYR anchor from active popularCurrencies
+  const usdToMyr = useMemo(() => {
+    const usdEntry = popularCurrencies.find((c) => c.code === 'USD');
+    return usdEntry && usdEntry.rateToMYR > 0 ? usdEntry.rateToMYR : 4.425;
+  }, [popularCurrencies]);
 
-  // All available currencies list with fallback definitions
   const allCurrencies = useMemo(() => {
-    const defaultList: PopularCurrency[] = [
-      { code: 'MYR', name: 'Malaysian Ringgit', symbol: 'RM', flag: '🇲🇾', rateToUSD: 1 / 4.05, rateToMYR: 1.0, rateToVND: currentRate, change24hPct: 0.22, category: 'Regional ASEAN' },
-      { code: 'VND', name: 'Vietnamese Dong', symbol: '₫', flag: '🇻🇳', rateToUSD: (1 / currentRate) / 4.05, rateToMYR: 1 / currentRate, rateToVND: 1.0, change24hPct: -0.22, category: 'Regional ASEAN' },
-      { code: 'USD', name: 'United States Dollar', symbol: '$', flag: '🇺🇸', rateToUSD: 1.0, rateToMYR: 4.425, rateToVND: 4.425 * currentRate, change24hPct: 0.12, category: 'Major' },
-      { code: 'SGD', name: 'Singapore Dollar', symbol: 'S$', flag: '🇸🇬', rateToUSD: 0.762, rateToMYR: 3.372, rateToVND: 3.372 * currentRate, change24hPct: -0.08, category: 'Regional ASEAN' },
-      { code: 'EUR', name: 'Euro', symbol: '€', flag: '🇪🇺', rateToUSD: 1.085, rateToMYR: 4.805, rateToVND: 4.805 * currentRate, change24hPct: 0.24, category: 'Major' },
-      { code: 'JPY', name: 'Japanese Yen', symbol: '¥', flag: '🇯🇵', rateToUSD: 0.0066, rateToMYR: 0.0295, rateToVND: 0.0295 * currentRate, change24hPct: -0.32, category: 'East Asia' },
-      { code: 'CNY', name: 'Chinese Yuan (RMB)', symbol: '¥', flag: '🇨🇳', rateToUSD: 0.138, rateToMYR: 0.611, rateToVND: 0.611 * currentRate, change24hPct: 0.05, category: 'East Asia' },
-      { code: 'GBP', name: 'British Pound', symbol: '£', flag: '🇬🇧', rateToUSD: 1.295, rateToMYR: 5.735, rateToVND: 5.735 * currentRate, change24hPct: 0.18, category: 'Major' },
-      { code: 'AUD', name: 'Australian Dollar', symbol: 'A$', flag: '🇦🇺', rateToUSD: 0.658, rateToMYR: 2.915, rateToVND: 2.915 * currentRate, change24hPct: -0.15, category: 'Major' },
-      { code: 'THB', name: 'Thai Baht', symbol: '฿', flag: '🇹🇭', rateToUSD: 0.029, rateToMYR: 0.128, rateToVND: 0.128 * currentRate, change24hPct: 0.14, category: 'Regional ASEAN' },
-      { code: 'KRW', name: 'South Korean Won', symbol: '₩', flag: '🇰🇷', rateToUSD: 0.00074, rateToMYR: 0.00328, rateToVND: 0.00328 * currentRate, change24hPct: -0.22, category: 'East Asia' },
-      { code: 'IDR', name: 'Indonesian Rupiah', symbol: 'Rp', flag: '🇮🇩', rateToUSD: 0.000062, rateToMYR: 0.000275, rateToVND: 0.000275 * currentRate, change24hPct: -0.04, category: 'Regional ASEAN' },
-      { code: 'HKD', name: 'Hong Kong Dollar', symbol: 'HK$', flag: '🇭🇰', rateToUSD: 0.128, rateToMYR: 0.568, rateToVND: 0.568 * currentRate, change24hPct: 0.08, category: 'East Asia' },
-      { code: 'TWD', name: 'New Taiwan Dollar', symbol: 'NT$', flag: '🇹🇼', rateToUSD: 0.031, rateToMYR: 0.138, rateToVND: 0.138 * currentRate, change24hPct: -0.11, category: 'East Asia' },
-      { code: 'CAD', name: 'Canadian Dollar', symbol: 'CA$', flag: '🇨🇦', rateToUSD: 0.705, rateToMYR: 3.12, rateToVND: 3.12 * currentRate, change24hPct: 0.06, category: 'Major' },
-      { code: 'CHF', name: 'Swiss Franc', symbol: 'CHF', flag: '🇨🇭', rateToUSD: 1.118, rateToMYR: 4.95, rateToVND: 4.95 * currentRate, change24hPct: 0.15, category: 'Major' },
-      { code: 'PHP', name: 'Philippine Peso', symbol: '₱', flag: '🇵🇭', rateToUSD: 0.0173, rateToMYR: 0.0765, rateToVND: 0.0765 * currentRate, change24hPct: -0.05, category: 'Regional ASEAN' },
-      { code: 'NZD', name: 'New Zealand Dollar', symbol: 'NZ$', flag: '🇳🇿', rateToUSD: 0.592, rateToMYR: 2.62, rateToVND: 2.62 * currentRate, change24hPct: -0.18, category: 'Major' },
-      { code: 'INR', name: 'Indian Rupee', symbol: '₹', flag: '🇮🇳', rateToUSD: 0.0116, rateToMYR: 0.0515, rateToVND: 0.0515 * currentRate, change24hPct: 0.02, category: 'Major' },
-      { code: 'AED', name: 'UAE Dirham', symbol: 'AED', flag: '🇦🇪', rateToUSD: 0.272, rateToMYR: 1.205, rateToVND: 1.205 * currentRate, change24hPct: 0.01, category: 'Major' },
-      { code: 'SAR', name: 'Saudi Riyal', symbol: 'SAR', flag: '🇸🇦', rateToUSD: 0.266, rateToMYR: 1.18, rateToVND: 1.18 * currentRate, change24hPct: 0.01, category: 'Major' },
-    ];
-
-    if (!popularCurrencies || popularCurrencies.length === 0) return defaultList;
-
     const map = new Map<string, PopularCurrency>();
-    // Add MYR and VND first
-    map.set('MYR', defaultList[0]);
-    map.set('VND', defaultList[1]);
 
-    // Add API currencies
-    popularCurrencies.forEach((c) => {
-      map.set(c.code, c);
+    map.set('MYR', {
+      code: 'MYR',
+      name: 'Malaysian Ringgit',
+      symbol: 'RM',
+      flag: '🇲🇾',
+      rateToUSD: 1 / usdToMyr,
+      rateToMYR: 1.0,
+      rateToVND: currentRate,
+      change24hPct,
+      category: 'Regional ASEAN',
     });
 
-    // Add any remaining from default list
-    defaultList.forEach((c) => {
-      if (!map.has(c.code)) map.set(c.code, c);
+    map.set('VND', {
+      code: 'VND',
+      name: 'Vietnamese Dong',
+      symbol: '₫',
+      flag: '🇻🇳',
+      rateToUSD: 1 / (usdToMyr * currentRate),
+      rateToMYR: 1 / currentRate,
+      rateToVND: 1.0,
+      change24hPct: -change24hPct,
+      category: 'Regional ASEAN',
+    });
+
+    popularCurrencies.forEach((c) => {
+      if (c.code !== 'MYR' && c.code !== 'VND') {
+        map.set(c.code, c);
+      }
     });
 
     return Array.from(map.values());
-  }, [popularCurrencies, currentRate]);
+  }, [popularCurrencies, currentRate, usdToMyr, change24hPct]);
 
   const fromCurrency = allCurrencies.find((c) => c.code === fromCode) || allCurrencies[0];
   const toCurrency = allCurrencies.find((c) => c.code === toCode) || allCurrencies[1];
 
-  // Calculate live cross rate: 1 fromCurrency = X toCurrency
+  // Cross rate: 1 fromCode = X toCode
   const crossRate = useMemo(() => {
     if (fromCode === toCode) return 1;
     if (fromCode === 'MYR' && toCode === 'VND') return currentRate;
     if (fromCode === 'VND' && toCode === 'MYR') return inverseRate;
-
-    // Via USD parity
-    const fromUsd = fromCurrency.rateToUSD || 1;
-    const toUsd = toCurrency.rateToUSD || 1;
-    if (toUsd === 0) return 1;
+    const fromUsd = fromCurrency.rateToUSD;
+    const toUsd = toCurrency.rateToUSD;
+    if (!fromUsd || !toUsd) return 1;
     return fromUsd / toUsd;
   }, [fromCode, toCode, fromCurrency, toCurrency, currentRate, inverseRate]);
 
+  const displayScale = fromCode === 'VND' ? 100000 : 1;
+  const scaledRate = crossRate * displayScale;
   const inverseCrossRate = crossRate > 0 ? 1 / crossRate : 0;
-  const isPos = change24hPct >= 0;
-  const numAmount = parseFloat(amount.replace(/,/g, '')) || 0;
+  const inverseScale = toCode === 'VND' ? 100000 : 1;
 
-  // Effective conversion calculation with optional spread margin
+  // Forgiving amount parse (allows empty string while typing)
+  const sanitized = amount.replace(/,/g, '').trim();
+  const parsedAmount = sanitized === '' ? 0 : parseFloat(sanitized);
+  const numAmount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : 0;
+
+  const midMarketValue = numAmount * crossRate;
   const effectiveRate = crossRate * (1 - spreadFeePct / 100);
   const convertedValue = numAmount * effectiveRate;
+  const feeLostQuote = Math.max(0, midMarketValue - convertedValue);
+  const feeLostBase = numAmount * (spreadFeePct / 100);
+
+  // Honest delta badge: exact 24h for MYR/VND, period change for other cross pairs
+  const isBaseMyrVnd = fromCode === 'MYR' && toCode === 'VND';
+  const isBaseVndMyr = fromCode === 'VND' && toCode === 'MYR';
+  const deltaBadge = isBaseMyrVnd
+    ? {
+        pct: change24hPct,
+        detail: `${change24h >= 0 ? '+' : ''}${change24h.toFixed(1)} ${toCode} · 24h`,
+      }
+    : isBaseVndMyr
+    ? {
+        pct: -change24hPct,
+        detail: `MYR/VND inv. · 24h`,
+      }
+    : {
+        pct: stats.totalChangePct,
+        detail: `${selectedRangeLabel} range`,
+      };
+  const isPos = deltaBadge.pct >= 0;
+
+  // Scale 52W range consistently for VND base
+  const rangeLow = stats.week52Low * displayScale;
+  const rangeHigh = stats.week52High * displayScale;
+  const rangePos = Math.max(0, Math.min(100, stats.rangePositionPct));
+
+  const feedLabel =
+    feedStatus === 'offline'
+      ? 'Offline Benchmark'
+      : feedStatus === 'partial'
+      ? 'Live Spot'
+      : 'Live Interbank';
 
   const handleSwap = () => {
     const oldFrom = fromCode;
     const oldTo = toCode;
     setPair(oldTo, oldFrom);
-
-    // Adjust amount intelligently based on magnitude
-    if (oldFrom === 'MYR' && oldTo === 'VND') {
+    if (oldTo === 'VND') {
       setAmount('100000');
-    } else if (oldFrom === 'VND' && oldTo === 'MYR') {
+    } else if (oldFrom === 'VND') {
       setAmount('100');
-    } else if (oldTo === 'VND') {
-      setAmount('100000');
-    } else if (convertedValue > 0) {
-      // Round to clean integer if large, or clean decimals
-      if (convertedValue > 1000) {
-        setAmount(Math.round(convertedValue).toString());
-      } else {
-        setAmount(parseFloat(convertedValue.toFixed(2)).toString());
+    } else if (midMarketValue > 0) {
+      setAmount(
+        midMarketValue >= 1000
+          ? String(Math.round(midMarketValue))
+          : String(parseFloat(midMarketValue.toFixed(2)))
+      );
+    }
+  };
+
+  const handleCopyResult = async () => {
+    const text = formatPairAmount(convertedValue, toCode, toCurrency.symbol);
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        throw new Error('Clipboard unavailable');
       }
+      await navigator.clipboard.writeText(text);
+      setCopyState('copied');
+      setTimeout(() => setCopyState('idle'), 2000);
+    } catch {
+      setCopyState('error');
+      setTimeout(() => setCopyState('idle'), 2500);
     }
   };
 
-  const handleSelectPair = (f: string, t: string) => {
-    setPair(f, t);
-    if (f === 'VND') {
-      setAmount('100000');
-    } else if (f === 'IDR' || f === 'KRW') {
-      setAmount('500000');
-    } else {
-      setAmount('100');
-    }
-  };
-
-  const handlePreset = (val: number) => {
-    setAmount(val.toString());
-  };
-
-  const handleCopyResult = () => {
-    const formattedStr =
-      toCode === 'VND' || toCode === 'IDR' || toCode === 'KRW'
-        ? `${Math.round(convertedValue).toLocaleString()} ${toCode}`
-        : `${toCurrency.symbol || ''} ${convertedValue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${toCode}`;
-
-    navigator.clipboard.writeText(formattedStr);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  // Dynamic quick preset buttons based on active source currency magnitude
   const presets = useMemo(() => {
-    if (fromCode === 'VND') {
-      return [100000, 200000, 500000, 1000000, 2000000, 5000000];
-    }
-    if (fromCode === 'IDR') {
-      return [100000, 500000, 1000000, 2000000, 5000000, 10000000];
-    }
-    if (fromCode === 'KRW' || fromCode === 'JPY') {
-      return [1000, 5000, 10000, 50000, 100000, 500000];
-    }
-    return [50, 100, 500, 1000, 2500, 5000];
+    if (fromCode === 'VND') return [100000, 200000, 500000, 1000000, 2000000];
+    if (fromCode === 'IDR') return [100000, 500000, 1000000, 2000000, 5000000];
+    if (fromCode === 'KRW' || fromCode === 'JPY') return [1000, 5000, 10000, 50000, 100000];
+    return [50, 100, 500, 1000, 2500];
   }, [fromCode]);
 
-  // Vietnamese polymer banknotes reference
-  const vnBanknotes = [
-    { value: 500000, label: '500,000 ₫', color: 'bg-teal-50 border-teal-200 text-teal-800', equiv: 500000 / currentRate, desc: 'Highest note • Cyan polymer' },
-    { value: 200000, label: '200,000 ₫', color: 'bg-amber-50 border-amber-200 text-amber-800', equiv: 200000 / currentRate, desc: 'Common note • Brown polymer' },
-    { value: 100000, label: '100,000 ₫', color: 'bg-emerald-50 border-emerald-200 text-emerald-800', equiv: 100000 / currentRate, desc: 'Wallet staple • Green polymer' },
-    { value: 50000, label: '50,000 ₫', color: 'bg-pink-50 border-pink-200 text-pink-800', equiv: 50000 / currentRate, desc: 'Street food staple • Purple-pink' },
-    { value: 20000, label: '20,000 ₫', color: 'bg-blue-50 border-blue-200 text-blue-800', equiv: 20000 / currentRate, desc: 'Small tip / Drink • Blue polymer' },
-    { value: 10000, label: '10,000 ₫', color: 'bg-yellow-50 border-yellow-200 text-yellow-800', equiv: 10000 / currentRate, desc: 'Small change • Olive-yellow' },
-  ];
-
-  // Common travel spending benchmark items
-  const travelPurchasingItems = [
-    { icon: Coffee, title: 'Street Ca Phe Sua Da', costVND: 25000, costMYR: 25000 / currentRate },
-    { icon: Utensils, title: 'Traditional Pho Bo Bowl', costVND: 55000, costMYR: 55000 / currentRate },
-    { icon: Car, title: 'Grab Ride (City Center)', costVND: 80000, costMYR: 80000 / currentRate },
-    { icon: Hotel, title: 'Boutique Hotel Room / Night', costVND: 850000, costMYR: 850000 / currentRate },
-  ];
-
-  // Format rate string for display
-  const formatDisplayRate = (rateVal: number, code: string) => {
-    if (code === 'VND' || code === 'IDR' || code === 'KRW') {
-      return formatRateVND(rateVal);
+  const targetDenoms = useMemo(() => {
+    const sym = toCurrency.symbol || toCode;
+    if (toCode === 'VND' || toCode === 'IDR') {
+      return [
+        { val: 500000, label: `500k ${sym}`, desc: 'Top polymer note', swatch: 'bg-[#0f5c4d]' },
+        { val: 200000, label: `200k ${sym}`, desc: 'Large daily note', swatch: 'bg-[#9a5b00]' },
+        { val: 100000, label: `100k ${sym}`, desc: 'Wallet staple', swatch: 'bg-[#0e6245]' },
+        { val: 50000, label: `50k ${sym}`, desc: 'Street food note', swatch: 'bg-[#a12639]' },
+        { val: 20000, label: `20k ${sym}`, desc: 'Drink / small tip', swatch: 'bg-[#155e85]' },
+        { val: 10000, label: `10k ${sym}`, desc: 'Small change', swatch: 'bg-[#6b7280]' },
+      ];
     }
-    return formatForeignRate(rateVal);
-  };
+    if (toCode === 'KRW' || toCode === 'JPY') {
+      return [
+        { val: 50000, label: `50,000 ${sym}`, desc: 'High denomination', swatch: 'bg-[#0f5c4d]' },
+        { val: 10000, label: `10,000 ${sym}`, desc: 'Standard note', swatch: 'bg-[#9a5b00]' },
+        { val: 5000, label: `5,000 ${sym}`, desc: 'Mid note', swatch: 'bg-[#0e6245]' },
+        { val: 1000, label: `1,000 ${sym}`, desc: 'Wallet staple', swatch: 'bg-[#a12639]' },
+        { val: 500, label: `500 ${sym}`, desc: 'Coin / note', swatch: 'bg-[#155e85]' },
+        { val: 100, label: `100 ${sym}`, desc: 'Small coin', swatch: 'bg-[#6b7280]' },
+      ];
+    }
+    return [
+      { val: 100, label: `100 ${toCode}`, desc: 'Large note', swatch: 'bg-[#0f5c4d]' },
+      { val: 50, label: `50 ${toCode}`, desc: 'Standard note', swatch: 'bg-[#9a5b00]' },
+      { val: 20, label: `20 ${toCode}`, desc: 'Mid note', swatch: 'bg-[#0e6245]' },
+      { val: 10, label: `10 ${toCode}`, desc: 'Daily staple', swatch: 'bg-[#a12639]' },
+      { val: 5, label: `5 ${toCode}`, desc: 'Small note', swatch: 'bg-[#155e85]' },
+      { val: 1, label: `1 ${toCode}`, desc: 'Single unit', swatch: 'bg-[#6b7280]' },
+    ];
+  }, [toCode, toCurrency.symbol]);
+
+  const costReferenceItems = [
+    { icon: Coffee, title: 'Street coffee', costUSD: 1.5 },
+    { icon: Utensils, title: 'Meal for two', costUSD: 12.0 },
+    { icon: Car, title: '5 km ride', costUSD: 3.5 },
+    { icon: Hotel, title: 'Hotel / night', costUSD: 35.0 },
+  ];
 
   return (
-    <div className="w-full flex flex-col justify-between py-6 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto space-y-6">
-      {/* Section Header Badge & Styled Line */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs ring-4 ring-indigo-500/10 flex-shrink-0">
-              <ArrowRightLeft className="w-4 h-4" />
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight font-heading">
-                All-Currency Exchange & Interactive FX Converter
-              </h2>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/80 uppercase tracking-wider font-heading">
-                Live Calculator
-              </span>
-            </div>
-          </div>
-
-          {/* Quick Active Pair Indicator */}
-          <div className="flex items-center gap-2 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200/80 text-xs font-mono">
-            <Globe2 className="w-3.5 h-3.5 text-indigo-600" />
-            <span className="text-slate-500">Active Pair:</span>
-            <span className="font-bold text-slate-800">{fromCurrency.flag} {fromCode} ➔ {toCurrency.flag} {toCode}</span>
-          </div>
+    <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-5">
+      {/* Compact Heading Band */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3 border-b border-[var(--border-hairline)]">
+        <div>
+          <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--accent)]">
+            01 · Spot Rate &amp; Converter
+          </p>
+          <h1 className="text-2xl sm:text-3xl font-bold text-[var(--ink)] font-heading leading-tight mt-0.5">
+            {fromCurrency.flag} {fromCode} to {toCurrency.flag} {toCode} Exchange Desk
+          </h1>
         </div>
-
-        {/* Soft Rounded Divider Line */}
-        <div className="h-[2px] w-full bg-gradient-to-r from-indigo-500 via-indigo-200/70 to-slate-200/40 rounded-full" />
+        <p className="text-xs font-mono text-[var(--ink-muted)] tabular-nums" title={source}>
+          Source: <span className="font-semibold text-[var(--ink-secondary)]">{feedLabel}</span>
+        </p>
       </div>
 
-      {/* Main 2-Column Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1 items-stretch">
-        {/* Left Column: Live Spot Benchmark Card + Travel Banknotes (6 Cols) */}
-        <div className="lg:col-span-6 flex flex-col justify-between space-y-5">
-          {/* Official Spot Overview Card with Changeable Currencies */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+      {/* Main 2-Column Interactive Instrument Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+        {/* Left Column: Live Spot Benchmark + Banknote Sheet */}
+        <div className="lg:col-span-6 flex flex-col gap-5">
+          {/* Spot Benchmark Card */}
+          <div className="bg-[var(--surface)] rounded-2xl border border-[var(--border-hairline)] p-5 sm:p-6 shadow-xs space-y-4">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Spot Benchmark Rate
-                </span>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 font-mono">
-                  Live Feed
-                </span>
-              </div>
+              <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                Mid-Market Spot Rate
+              </span>
               <span
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold font-mono border tabular-nums ${
                   isPos
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    : 'bg-rose-50 text-rose-700 border border-rose-200'
+                    ? 'bg-[var(--gain-soft)] text-[var(--gain)] border-[var(--gain-border)]'
+                    : 'bg-[var(--loss-soft)] text-[var(--loss)] border-[var(--loss-border)]'
                 }`}
               >
-                {isPos ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />}
-                <span>{isPos ? '+' : ''}{change24hPct.toFixed(2)}%</span>
-                <span className="text-[11px] font-normal font-mono">
-                  ({isPos ? '+' : ''}{change24h.toFixed(1)} {toCode})
+                {isPos ? (
+                  <TrendingUp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <TrendingDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {isPos ? '+' : ''}
+                  {deltaBadge.pct.toFixed(2)}%
                 </span>
+                <span className="font-normal opacity-90">({deltaBadge.detail})</span>
               </span>
             </div>
 
-            {/* Currency Selector Controls for the Rate Display */}
-            <div className="flex items-center justify-between gap-2 p-2 bg-slate-50/90 rounded-xl border border-slate-200">
-              <div className="flex-1 min-w-0">
-                <select
-                  value={fromCode}
-                  onChange={(e) => setFromCode(e.target.value)}
-                  id="select-rate-display-from"
-                  className="w-full bg-white border border-slate-200 text-slate-900 font-bold font-mono text-xs px-2.5 py-1.5 rounded-lg shadow-xs focus:outline-none focus:border-indigo-500 cursor-pointer"
-                >
-                  {allCurrencies.map((c) => (
-                    <option key={`rate-from-${c.code}`} value={c.code}>
-                      {c.flag} {c.code} - {c.name}
-                    </option>
-                  ))}
-                </select>
+            {/* Big Primary Rate Output */}
+            <div className="space-y-1.5">
+              <div className="flex items-baseline gap-2 flex-wrap">
+                <span className="text-base sm:text-lg font-mono font-medium text-[var(--ink-muted)] tabular-nums">
+                  {displayScale.toLocaleString('en-US')} {fromCode} =
+                </span>
+                <span className="text-3xl sm:text-4xl font-bold font-mono text-[var(--ink)] tracking-tight tabular-nums">
+                  {formatDisplayRate(scaledRate, toCode)}
+                </span>
+                <span className="text-lg sm:text-xl font-bold font-mono text-[var(--accent)]">
+                  {toCode}
+                </span>
               </div>
+              <p className="text-xs font-mono text-[var(--ink-muted)] tabular-nums">
+                Inverse: {inverseScale.toLocaleString('en-US')} {toCode} ={' '}
+                <strong className="text-[var(--ink-secondary)]">
+                  {formatDisplayRate(inverseCrossRate * inverseScale, fromCode)} {fromCode}
+                </strong>
+              </p>
+            </div>
 
-              <button
-                type="button"
-                onClick={handleSwap}
-                title="Swap Base and Quote Currencies"
-                className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-indigo-600 hover:border-indigo-300 transition shadow-xs cursor-pointer flex-shrink-0"
+            {/* Active Pair 52-Week Range Bar */}
+            <div className="pt-2 space-y-2 border-t border-[var(--border-hairline)]">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[var(--ink-muted)] tabular-nums flex-wrap">
+                <span>
+                  52W Low:{' '}
+                  <strong className="text-[var(--ink)]">
+                    {formatDisplayRate(rangeLow, toCode)} {toCode}
+                  </strong>
+                </span>
+                <span className="font-semibold text-[var(--accent)]">
+                  {Math.round(rangePos)}th percentile
+                </span>
+                <span>
+                  52W High:{' '}
+                  <strong className="text-[var(--ink)]">
+                    {formatDisplayRate(rangeHigh, toCode)} {toCode}
+                  </strong>
+                </span>
+              </div>
+              <div
+                className="relative w-full h-2.5 bg-[var(--well)] rounded-full border border-[var(--border-hairline)]"
+                role="meter"
+                aria-label="Position within 52-week range"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(rangePos)}
               >
-                <ArrowRightLeft className="w-4 h-4" />
-              </button>
-
-              <div className="flex-1 min-w-0">
-                <select
-                  value={toCode}
-                  onChange={(e) => setToCode(e.target.value)}
-                  id="select-rate-display-to"
-                  className="w-full bg-white border border-indigo-200 text-indigo-950 font-bold font-mono text-xs px-2.5 py-1.5 rounded-lg shadow-xs focus:outline-none focus:border-indigo-500 cursor-pointer"
-                >
-                  {allCurrencies.map((c) => (
-                    <option key={`rate-to-${c.code}`} value={c.code}>
-                      {c.flag} {c.code} - {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Primary Big Numbers for Active Changeable Pair */}
-            <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 pt-1">
-              <div>
-                <div className="flex items-baseline gap-2 flex-wrap">
-                  <span className="text-3xl sm:text-4xl font-extrabold font-mono text-slate-900 tracking-tight">
-                    {fromCode === 'VND' ? (
-                      <>100,000 {fromCode} = {formatDisplayRate(crossRate * 100000, toCode)}</>
-                    ) : (
-                      <>1 {fromCode} = {formatDisplayRate(crossRate, toCode)}</>
-                    )}
-                  </span>
-                  <span className="text-xl font-bold text-indigo-600">{toCode}</span>
-                </div>
-                <div className="text-xs text-slate-500 font-mono mt-1">
-                  Inverse:{' '}
-                  {toCode === 'VND' ? (
-                    <>100,000 {toCode} = <strong className="text-slate-700">{formatDisplayRate(inverseCrossRate * 100000, fromCode)}</strong> {fromCode}</>
-                  ) : (
-                    <>1 {toCode} = <strong className="text-slate-700">{formatDisplayRate(inverseCrossRate, fromCode)}</strong> {fromCode}</>
-                  )}{' '}
-                  ({fromCurrency.symbol || fromCode} {fromCode === 'VND' ? '100,000' : '1'} ≈ {formatDisplayRate(fromCode === 'VND' ? crossRate * 100000 : crossRate, toCode)} {toCurrency.symbol || toCode})
-                </div>
-              </div>
-            </div>
-
-            {/* 52-Week Visual Range Indicator (for benchmark pair) */}
-            <div className="pt-2 space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
-                <span>52W Low: <strong className="text-slate-700">{formatRateVND(stats.week52Low)} ₫</strong></span>
-                <span className="text-indigo-600 font-semibold">{stats.rangePositionPct.toFixed(0)}% of 52W Range</span>
-                <span>52W High: <strong className="text-slate-700">{formatRateVND(stats.week52High)} ₫</strong></span>
-              </div>
-              <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden p-0.5 border border-slate-200">
                 <div
-                  className="bg-indigo-600 h-full rounded-full transition-all duration-500"
-                  style={{ width: `${Math.max(5, Math.min(95, stats.rangePositionPct))}%` }}
+                  className="absolute inset-y-0 left-0 rounded-full bg-[var(--accent-soft)] border-r-2 border-[var(--accent)] transition-all duration-300"
+                  style={{ width: `${Math.max(4, Math.min(98, rangePos))}%` }}
+                />
+                <div
+                  className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-[var(--accent)] border-2 border-white shadow-xs transition-all duration-300"
+                  style={{ left: `${Math.max(3, Math.min(97, rangePos))}%` }}
                 />
               </div>
             </div>
 
-            {/* Micro Stats Matrix */}
-            <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-center">
-              <div className="p-2 rounded-xl bg-slate-50 border border-slate-200/60">
-                <span className="text-[10px] uppercase font-bold text-slate-400 block">Active Pair</span>
-                <span className="text-xs font-mono font-bold text-slate-800 mt-0.5 block">{fromCode} ➔ {toCode}</span>
+            {/* Micro Status Strip */}
+            <div className="grid grid-cols-3 gap-2.5 text-left">
+              <div className="p-2.5 rounded-xl bg-[var(--well)] border border-[var(--border-hairline)]">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-muted)] block">
+                  Pair
+                </span>
+                <span className="text-xs font-mono font-bold text-[var(--ink)] mt-0.5 block">
+                  {fromCode} → {toCode}
+                </span>
               </div>
-              <div className="p-2 rounded-xl bg-slate-50 border border-slate-200/60">
-                <span className="text-[10px] uppercase font-bold text-slate-400 block">Spread Margin</span>
-                <span className="text-xs font-mono font-bold text-slate-800 mt-0.5 block">{spreadFeePct.toFixed(1)}%</span>
+              <div className="p-2.5 rounded-xl bg-[var(--well)] border border-[var(--border-hairline)]">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-muted)] block">
+                  Spread
+                </span>
+                <span className="text-xs font-mono font-bold text-[var(--ink)] mt-0.5 block tabular-nums">
+                  {spreadFeePct.toFixed(1)}%
+                </span>
               </div>
-              <div className="p-2 rounded-xl bg-slate-50 border border-slate-200/60">
-                <span className="text-[10px] uppercase font-bold text-slate-400 block">Feed Status</span>
-                <span className="text-xs font-mono font-bold text-indigo-600 mt-0.5 block truncate">Live Interbank</span>
+              <div className="p-2.5 rounded-xl bg-[var(--well)] border border-[var(--border-hairline)]">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-muted)] block">
+                  Data Mode
+                </span>
+                <span
+                  className={`text-xs font-mono font-bold mt-0.5 block ${
+                    feedStatus === 'offline' ? 'text-[var(--warn)]' : 'text-[var(--accent)]'
+                  }`}
+                >
+                  {feedStatus === 'offline' ? 'Benchmark' : feedStatus === 'partial' ? 'Mixed' : 'Live'}
+                </span>
               </div>
             </div>
           </div>
 
-          {/* Dynamic Denominations Quick Sheet for Base / Target Currencies */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-            <div className="flex items-center justify-between">
+          {/* Target Currency Denominations Quick Sheet */}
+          <div className="bg-[var(--surface)] rounded-2xl border border-[var(--border-hairline)] p-5 shadow-xs space-y-3 flex-1">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Banknote className="w-4 h-4 text-emerald-600" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                  {toCode} Denominations & Quick Conversion
-                </h3>
+                <Banknote className="w-4 h-4 text-[var(--accent)] shrink-0" aria-hidden="true" />
+                <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--ink)] font-heading">
+                  {toCode} Note Quick Sheet
+                </h2>
               </div>
-              <span className="text-[11px] text-slate-400 font-mono">{fromCode} Equivalent</span>
+              <span className="text-[11px] font-mono text-[var(--ink-muted)]">
+                Click to invert
+              </span>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {(() => {
-                // Generate dynamic denominations tailored to the target currency
-                const targetDenoms = (() => {
-                  if (toCode === 'VND' || toCode === 'IDR') {
-                    return [
-                      { val: 500000, label: `500,000 ${toCurrency.symbol || toCode}`, color: 'bg-teal-50 border-teal-200 text-teal-800', desc: 'Highest note' },
-                      { val: 200000, label: `200,000 ${toCurrency.symbol || toCode}`, color: 'bg-amber-50 border-amber-200 text-amber-800', desc: 'Common large note' },
-                      { val: 100000, label: `100,000 ${toCurrency.symbol || toCode}`, color: 'bg-emerald-50 border-emerald-200 text-emerald-800', desc: 'Daily wallet staple' },
-                      { val: 50000, label: `50,000 ${toCurrency.symbol || toCode}`, color: 'bg-pink-50 border-pink-200 text-pink-800', desc: 'Mid denomination' },
-                      { val: 20000, label: `20,000 ${toCurrency.symbol || toCode}`, color: 'bg-blue-50 border-blue-200 text-blue-800', desc: 'Small spend / tip' },
-                      { val: 10000, label: `10,000 ${toCurrency.symbol || toCode}`, color: 'bg-yellow-50 border-yellow-200 text-yellow-800', desc: 'Small change' },
-                    ];
-                  }
-                  if (toCode === 'KRW' || toCode === 'JPY') {
-                    return [
-                      { val: 50000, label: `50,000 ${toCurrency.symbol || toCode}`, color: 'bg-teal-50 border-teal-200 text-teal-800', desc: 'High note' },
-                      { val: 10000, label: `10,000 ${toCurrency.symbol || toCode}`, color: 'bg-amber-50 border-amber-200 text-amber-800', desc: 'Standard note' },
-                      { val: 5000, label: `5,000 ${toCurrency.symbol || toCode}`, color: 'bg-emerald-50 border-emerald-200 text-emerald-800', desc: 'Mid note' },
-                      { val: 1000, label: `1,000 ${toCurrency.symbol || toCode}`, color: 'bg-pink-50 border-pink-200 text-pink-800', desc: 'Wallet staple' },
-                      { val: 500, label: `500 ${toCurrency.symbol || toCode}`, color: 'bg-blue-50 border-blue-200 text-blue-800', desc: 'Coin / Note' },
-                      { val: 100, label: `100 ${toCurrency.symbol || toCode}`, color: 'bg-yellow-50 border-yellow-200 text-yellow-800', desc: 'Small coin' },
-                    ];
-                  }
-                  return [
-                    { val: 100, label: `100 ${toCurrency.symbol || toCode}`, color: 'bg-teal-50 border-teal-200 text-teal-800', desc: 'Large note' },
-                    { val: 50, label: `50 ${toCurrency.symbol || toCode}`, color: 'bg-amber-50 border-amber-200 text-amber-800', desc: 'Standard note' },
-                    { val: 20, label: `20 ${toCurrency.symbol || toCode}`, color: 'bg-emerald-50 border-emerald-200 text-emerald-800', desc: 'Mid note' },
-                    { val: 10, label: `10 ${toCurrency.symbol || toCode}`, color: 'bg-pink-50 border-pink-200 text-pink-800', desc: 'Daily staple' },
-                    { val: 5, label: `5 ${toCurrency.symbol || toCode}`, color: 'bg-blue-50 border-blue-200 text-blue-800', desc: 'Small note' },
-                    { val: 1, label: `1 ${toCurrency.symbol || toCode}`, color: 'bg-yellow-50 border-yellow-200 text-yellow-800', desc: 'Single unit' },
-                  ];
-                })();
-
-                return targetDenoms.map((d) => {
-                  const fromEquiv = crossRate > 0 ? d.val / crossRate : 0;
-                  const formattedEquiv =
-                    fromCode === 'VND' || fromCode === 'IDR' || fromCode === 'KRW'
-                      ? `${Math.round(fromEquiv).toLocaleString()} ${fromCode}`
-                      : `${fromCurrency.symbol || ''} ${fromEquiv.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${fromCode}`;
-
-                  return (
-                    <div
-                      key={d.val}
-                      onClick={() => {
-                        // Set converter to calculate this denomination
-                        setAmount(d.val.toString());
-                        const oldFrom = fromCode;
-                        const oldTo = toCode;
-                        setFromCode(oldTo);
-                        setToCode(oldFrom);
-                      }}
-                      className={`p-2.5 rounded-xl border ${d.color} hover:shadow-xs transition cursor-pointer flex flex-col justify-between`}
-                      title={`Click to calculate ${d.label} in ${fromCode}`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono font-bold text-xs">{d.label}</span>
-                        <span className="text-[10px] font-bold font-mono">
-                          ≈ {formattedEquiv}
+              {targetDenoms.map((d) => {
+                const fromEquiv = crossRate > 0 ? d.val / crossRate : 0;
+                return (
+                  <button
+                    key={d.val}
+                    type="button"
+                    onClick={() => {
+                      setAmount(String(d.val));
+                      setPair(toCode, fromCode);
+                    }}
+                    className="group min-h-[56px] p-2.5 rounded-xl bg-[var(--well)] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] hover:border-[var(--accent-border)] transition-colors cursor-pointer text-left flex flex-col justify-between"
+                    title={`Convert ${d.val.toLocaleString('en-US')} ${toCode} to ${fromCode}`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${d.swatch}`} aria-hidden="true" />
+                        <span className="font-mono font-bold text-xs text-[var(--ink)] tabular-nums">
+                          {d.label}
                         </span>
-                      </div>
-                      <span className="text-[10px] text-slate-500 mt-1 truncate">{d.desc}</span>
+                      </span>
                     </div>
-                  );
-                });
-              })()}
+                    <div className="mt-1 flex items-baseline justify-between gap-1">
+                      <span className="font-mono text-[11px] font-semibold text-[var(--accent)] tabular-nums">
+                        ≈ {formatPairAmount(fromEquiv, fromCode, fromCurrency.symbol)}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
 
-        {/* Right Column: Universal Any-to-Any Currency Converter (6 Cols) */}
-        <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-6 shadow-sm flex flex-col justify-between space-y-5">
-          <div>
-            {/* Header with Switch */}
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold text-xs">
-                  <Zap className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-slate-800">Universal FX Multi-Converter</h3>
-                  <p className="text-[11px] text-slate-500">Instant real-time currency exchange for all world currencies</p>
-                </div>
+        {/* Right Column: Interactive Currency Converter + Spread Simulator */}
+        <div className="lg:col-span-6 bg-[var(--surface)] rounded-2xl border border-[var(--border-hairline)] p-5 sm:p-6 shadow-xs flex flex-col justify-between gap-4">
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--border-hairline)]">
+              <div>
+                <h2 className="text-base font-bold font-heading text-[var(--ink)]">
+                  Currency Converter
+                </h2>
+                <p className="text-xs text-[var(--ink-muted)]">
+                  Two-way spot calculation with channel spread preview
+                </p>
               </div>
-
               <button
+                type="button"
                 onClick={handleSwap}
-                className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-600 transition border border-slate-200 cursor-pointer"
-                title="Swap source and target currencies"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3 py-1.5 rounded-xl bg-[var(--well)] hover:bg-[var(--accent-soft)] text-[var(--ink)] hover:text-[var(--accent)] border border-[var(--border-strong)] hover:border-[var(--accent-border)] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                aria-label={`Swap ${fromCode} and ${toCode}`}
               >
-                <ArrowRightLeft className="w-3.5 h-3.5" />
-                <span>Swap ({fromCode} ⇄ {toCode})</span>
+                <ArrowRightLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Swap</span>
               </button>
             </div>
 
-            {/* Inputs & Conversion Fields */}
-            <div className="space-y-3.5 pt-3">
-              {/* Source Currency & Amount Input Field */}
-              <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200 focus-within:border-indigo-500 focus-within:bg-white transition">
-                <div className="flex items-center justify-between text-xs text-slate-500 mb-1">
-                  <span className="font-semibold text-slate-700">Source Currency & Amount</span>
-                  <span className="font-mono text-slate-500 text-[11px] truncate max-w-[160px]">{fromCurrency.name}</span>
-                </div>
-                <div className="flex items-center justify-between gap-2.5">
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    id="input-spot-converter-amount"
-                    className="w-full bg-transparent text-xl sm:text-2xl font-mono font-bold text-slate-900 focus:outline-none"
-                    placeholder="0"
-                  />
-                  {/* Currency Selector for FROM */}
-                  <select
-                    value={fromCode}
-                    onChange={(e) => setFromCode(e.target.value)}
-                    className="bg-white border border-slate-200 text-slate-800 font-bold font-mono text-xs px-2.5 py-1.5 rounded-lg shadow-xs focus:outline-none focus:border-indigo-500 cursor-pointer"
-                  >
-                    {allCurrencies.map((c) => (
-                      <option key={`from-${c.code}`} value={c.code}>
-                        {c.flag} {c.code} - {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+            {/* Source Input Well */}
+            <div className="bg-[var(--well)] rounded-xl p-3.5 border border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:bg-white transition-colors space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="input-spot-converter-amount"
+                  className="text-xs font-semibold text-[var(--ink-secondary)]"
+                >
+                  You send
+                </label>
+                <span className="text-[11px] text-[var(--ink-muted)]">{fromCurrency.name}</span>
               </div>
-
-              {/* Quick Amount Presets */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-[10px] uppercase font-bold text-slate-400">
-                  <span>Quick Amount Presets:</span>
-                  <span className="text-indigo-600 font-mono font-normal">Base: {fromCode}</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {presets.map((preset) => (
-                    <button
-                      key={preset}
-                      onClick={() => handlePreset(preset)}
-                      className="px-2 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-xs font-mono font-medium text-slate-700 transition cursor-pointer border border-slate-200"
-                    >
-                      {preset >= 1000000
-                        ? `${(preset / 1000000).toLocaleString()}M ${fromCode}`
-                        : `${preset.toLocaleString()} ${fromCode}`}
-                    </button>
+              <div className="flex items-center gap-2.5 flex-wrap sm:flex-nowrap">
+                <input
+                  id="input-spot-converter-amount"
+                  type="number"
+                  inputMode="decimal"
+                  min="0"
+                  step="any"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  className="w-full min-w-0 bg-transparent text-2xl sm:text-3xl font-mono font-bold text-[var(--ink)] tabular-nums focus:outline-none"
+                  placeholder="0"
+                />
+                <label htmlFor="select-spot-from" className="sr-only">
+                  Source currency
+                </label>
+                <select
+                  id="select-spot-from"
+                  value={fromCode}
+                  onChange={(e) => setFromCode(e.target.value)}
+                  className="min-h-[44px] sm:min-h-[38px] w-full sm:w-auto bg-white border border-[var(--border-strong)] text-[var(--ink)] font-bold font-mono text-xs px-3 py-1.5 rounded-lg cursor-pointer shrink-0"
+                >
+                  {allCurrencies.map((c) => (
+                    <option key={`from-${c.code}`} value={c.code}>
+                      {c.flag} {c.code}
+                    </option>
                   ))}
-                </div>
+                </select>
               </div>
+            </div>
 
-              {/* Target Currency & Converted Output Field */}
-              <div className="bg-indigo-50/70 rounded-xl p-3.5 border border-indigo-200 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-xs text-indigo-700 mb-1">
-                  <span className="font-bold uppercase tracking-wider text-[10px]">Target Currency & Converted Value</span>
-                  {/* Currency Selector for TO */}
-                  <select
-                    value={toCode}
-                    onChange={(e) => setToCode(e.target.value)}
-                    className="bg-white border border-indigo-200 text-indigo-900 font-bold font-mono text-xs px-2 py-1 rounded-md shadow-xs focus:outline-none focus:border-indigo-500 cursor-pointer"
-                  >
-                    {allCurrencies.map((c) => (
-                      <option key={`to-${c.code}`} value={c.code}>
-                        {c.flag} {c.code} - {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="flex items-center justify-between gap-3 pt-1">
-                  <div className="text-2xl sm:text-3xl font-mono font-extrabold text-indigo-950 tracking-tight truncate">
-                    {toCode === 'VND' || toCode === 'IDR' || toCode === 'KRW'
-                      ? `${Math.round(convertedValue).toLocaleString()} ${toCode}`
-                      : `${toCurrency.symbol || ''} ${convertedValue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${toCode}`}
-                  </div>
-
+            {/* Quick Amount Presets */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-muted)] mr-1">
+                Quick:
+              </span>
+              {presets.map((preset) => {
+                const isSelected = numAmount === preset;
+                return (
                   <button
-                    onClick={handleCopyResult}
-                    id="btn-copy-spot-result"
-                    className="flex items-center gap-1 text-xs font-semibold px-3 py-1.5 rounded-lg bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-300 transition shadow-xs cursor-pointer flex-shrink-0"
+                    key={preset}
+                    type="button"
+                    onClick={() => setAmount(String(preset))}
+                    className={`min-h-[36px] sm:min-h-[30px] px-2.5 py-1 rounded-lg text-xs font-mono font-semibold border transition-colors cursor-pointer tabular-nums ${
+                      isSelected
+                        ? 'bg-[var(--accent)] text-white border-[var(--accent)]'
+                        : 'bg-[var(--surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:bg-[var(--well)]'
+                    }`}
                   >
-                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copied ? 'Copied' : 'Copy'}</span>
+                    {preset >= 1000000
+                      ? `${preset / 1000000}M`
+                      : preset.toLocaleString('en-US')}{' '}
+                    {fromCode}
                   </button>
-                </div>
+                );
+              })}
+            </div>
+
+            {/* Target Output Well */}
+            <div className="bg-[var(--accent-soft)] rounded-xl p-4 border border-[var(--accent-border)] space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label
+                  htmlFor="select-spot-to"
+                  className="text-xs font-bold uppercase tracking-wider text-[var(--accent)]"
+                >
+                  Recipient gets <span className="font-normal normal-case text-[var(--ink-secondary)]">({toCurrency.name})</span>
+                </label>
+                <select
+                  id="select-spot-to"
+                  value={toCode}
+                  onChange={(e) => setToCode(e.target.value)}
+                  className="min-h-[44px] sm:min-h-[36px] bg-white border border-[var(--accent-border)] text-[var(--ink)] font-bold font-mono text-xs px-3 py-1 rounded-lg cursor-pointer shrink-0"
+                >
+                  {allCurrencies.map((c) => (
+                    <option key={`to-${c.code}`} value={c.code}>
+                      {c.flag} {c.code}
+                    </option>
+                  ))}
+                </select>
               </div>
 
-              {/* Channel Spread Simulator */}
-              <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-slate-700 flex items-center gap-1.5">
-                    <Sliders className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Channel Fee / Spread Simulation</span>
-                  </span>
-                  <span className="font-mono font-bold text-indigo-600">
-                    {spreadFeePct === 0 ? '0% (Pure Mid-Market)' : `-${spreadFeePct}% spread`}
-                  </span>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div
+                  className="text-2xl sm:text-3xl font-mono font-bold text-[var(--ink)] tracking-tight tabular-nums break-words"
+                  aria-live="polite"
+                >
+                  {formatPairAmount(convertedValue, toCode, toCurrency.symbol)}
                 </div>
 
-                <div className="grid grid-cols-4 gap-1.5 text-[11px]">
-                  {[
-                    { label: 'Mid-Market', pct: 0 },
-                    { label: 'ATM / Wise', pct: 1.0 },
-                    { label: 'Bank Card', pct: 2.5 },
-                    { label: 'Airport Booth', pct: 4.0 },
-                  ].map((chan) => (
+                <button
+                  type="button"
+                  onClick={handleCopyResult}
+                  id="btn-copy-spot-result"
+                  className={`inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                    copyState === 'copied'
+                      ? 'bg-[var(--gain-soft)] text-[var(--gain)] border-[var(--gain-border)]'
+                      : copyState === 'error'
+                      ? 'bg-[var(--loss-soft)] text-[var(--loss)] border-[var(--loss-border)]'
+                      : 'bg-white text-[var(--accent)] border-[var(--accent-border)] hover:bg-[var(--well)]'
+                  }`}
+                >
+                  {copyState === 'copied' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Copied</span>
+                    </>
+                  ) : copyState === 'error' ? (
+                    <>
+                      <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Copy failed</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {spreadFeePct > 0 && numAmount > 0 && (
+                <div className="pt-2 border-t border-[var(--accent-border)]/70 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-mono tabular-nums gap-2 flex-wrap">
+                    <span className="text-[var(--ink-secondary)]">
+                      Mid-market: {formatPairAmount(midMarketValue, toCode, toCurrency.symbol)}
+                    </span>
+                    <span className="font-semibold text-[var(--loss)]">
+                      Spread cost: −{formatPairAmount(feeLostQuote, toCode, toCurrency.symbol)} (≈{' '}
+                      {formatPairAmount(feeLostBase, fromCode, fromCurrency.symbol)})
+                    </span>
+                  </div>
+                  <div className="flex w-full h-1.5 rounded-full overflow-hidden bg-[var(--loss-soft)]">
+                    <div
+                      className="bg-[var(--accent)] h-full"
+                      style={{ width: `${100 - spreadFeePct}%` }}
+                    />
+                    <div
+                      className="bg-[var(--loss)] h-full"
+                      style={{ width: `${spreadFeePct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Channel Spread Simulator */}
+            <div className="bg-[var(--well)] rounded-xl p-3.5 border border-[var(--border-hairline)] space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-[var(--ink)] flex items-center gap-1.5">
+                  <Sliders className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
+                  <span>Channel spread estimate</span>
+                </span>
+                <span
+                  className={`font-mono font-semibold tabular-nums ${
+                    spreadFeePct === 0 ? 'text-[var(--gain)]' : 'text-[var(--loss)]'
+                  }`}
+                >
+                  {spreadFeePct === 0 ? '0.0% mid-market' : `−${spreadFeePct.toFixed(1)}% markup`}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {[
+                  { label: 'Mid-Market', pct: 0 },
+                  { label: 'Fintech / ATM', pct: 1.0 },
+                  { label: 'Bank Card', pct: 2.5 },
+                  { label: 'Airport Booth', pct: 4.0 },
+                ].map((chan) => {
+                  const active = spreadFeePct === chan.pct;
+                  return (
                     <button
                       key={chan.label}
+                      type="button"
                       onClick={() => setSpreadFeePct(chan.pct)}
-                      className={`py-1 px-1.5 rounded-lg font-medium transition cursor-pointer border text-center ${
-                        spreadFeePct === chan.pct
-                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                      aria-pressed={active}
+                      className={`min-h-[44px] sm:min-h-[40px] px-2 py-1.5 rounded-lg border text-center transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[var(--accent)] text-white border-[var(--accent)]'
+                          : 'bg-white text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:bg-[var(--surface)] hover:border-[var(--border-strong)]'
                       }`}
                     >
-                      <div>{chan.label}</div>
-                      <div className="font-mono text-[9px] opacity-80">({chan.pct}%)</div>
+                      <span className="block text-xs font-semibold leading-tight">{chan.label}</span>
+                      <span className="block font-mono text-[11px] opacity-85 tabular-nums">
+                        {chan.pct.toFixed(1)}%
+                      </span>
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
             </div>
           </div>
 
-          {/* Purchasing Power Guide - Dynamically adapts to active pair */}
-          <div className="pt-2 border-t border-slate-100">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1.5">
-              Purchasing Power & Cost Reference ({fromCode} ➔ {toCode}):
-            </span>
+          {/* Indicative Travel Cost Reference */}
+          <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                Indicative Local Cost Reference
+              </span>
+              <span className="text-[11px] font-mono text-[var(--ink-muted)]">
+                USD-indexed estimate
+              </span>
+            </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {[
-                { icon: Coffee, title: 'Street Food / Coffee', costUSD: 1.5 },
-                { icon: Utensils, title: 'Sit-Down Meal (2p)', costUSD: 12.0 },
-                { icon: Car, title: 'Ride / Taxi Trip (5km)', costUSD: 3.5 },
-                { icon: Hotel, title: 'Boutique Hotel / Night', costUSD: 35.0 },
-              ].map((item) => {
+              {costReferenceItems.map((item) => {
                 const Icon = item.icon;
-                const costInTarget = item.costUSD * (toCurrency.rateToUSD ? 1 / toCurrency.rateToUSD : 1);
-                const costInSource = item.costUSD * (fromCurrency.rateToUSD ? 1 / fromCurrency.rateToUSD : 1);
-
-                const formattedTarget =
-                  toCode === 'VND' || toCode === 'IDR'
-                    ? `${(costInTarget / 1000).toFixed(0)}k ${toCode}`
-                    : `${toCurrency.symbol || ''}${costInTarget.toFixed(toCode === 'KRW' || toCode === 'JPY' ? 0 : 2)}`;
-
-                const formattedSource =
-                  fromCode === 'VND' || fromCode === 'IDR'
-                    ? `${(costInSource / 1000).toFixed(0)}k ${fromCode}`
-                    : `${fromCurrency.symbol || ''} ${costInSource.toFixed(fromCode === 'KRW' || fromCode === 'JPY' ? 0 : 2)}`;
+                const costTarget =
+                  toCurrency.rateToUSD > 0 ? item.costUSD / toCurrency.rateToUSD : 0;
+                const costSource =
+                  fromCurrency.rateToUSD > 0 ? item.costUSD / fromCurrency.rateToUSD : 0;
+                const fmtCompact = (val: number, code: string) =>
+                  code === 'VND' || code === 'IDR'
+                    ? `${Math.round(val / 1000).toLocaleString('en-US')}k ${code}`
+                    : `${val.toLocaleString('en-US', {
+                        minimumFractionDigits: code === 'KRW' || code === 'JPY' ? 0 : 1,
+                        maximumFractionDigits: code === 'KRW' || code === 'JPY' ? 0 : 1,
+                      })} ${code}`;
 
                 return (
-                  <div key={item.title} className="p-2 rounded-lg bg-slate-50 border border-slate-200 text-xs">
-                    <div className="flex items-center gap-1.5 text-slate-700 font-semibold text-[11px]">
-                      <Icon className="w-3 h-3 text-indigo-600 flex-shrink-0" />
-                      <span className="truncate">{item.title}</span>
+                  <div
+                    key={item.title}
+                    className="p-2.5 rounded-xl bg-[var(--well)] border border-[var(--border-hairline)]"
+                  >
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--ink-secondary)]">
+                      <Icon className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" aria-hidden="true" />
+                      <span>{item.title}</span>
                     </div>
-                    <div className="mt-1 flex items-baseline justify-between font-mono text-[10px]">
-                      <span className="text-slate-500">{formattedTarget}</span>
-                      <span className="font-bold text-slate-800">{formattedSource}</span>
+                    <div className="mt-1 font-mono text-xs font-bold text-[var(--ink)] tabular-nums">
+                      {fmtCompact(costTarget, toCode)}
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--ink-muted)] tabular-nums">
+                      ≈ {fmtCompact(costSource, fromCode)}
                     </div>
                   </div>
                 );
@@ -680,4 +759,3 @@ export function SectionSpotConverter({
     </div>
   );
 }
-

@@ -1,29 +1,36 @@
 import type { Metadata } from 'next';
-import { Outfit, Plus_Jakarta_Sans } from 'next/font/google';
+import { Space_Grotesk, Plus_Jakarta_Sans, IBM_Plex_Mono } from 'next/font/google';
 import './globals.css';
 
-const filsonSoft = Outfit({
+const spaceGrotesk = Space_Grotesk({
   subsets: ['latin'],
-  weight: ['400', '500', '600', '700', '800'],
-  variable: '--font-filson-soft',
+  weight: ['500', '600', '700'],
+  variable: '--font-space-grotesk',
   display: 'swap',
 });
 
-const bodySans = Plus_Jakarta_Sans({
+const plusJakarta = Plus_Jakarta_Sans({
   subsets: ['latin'],
   weight: ['400', '500', '600', '700'],
-  variable: '--font-body',
+  variable: '--font-plus-jakarta',
+  display: 'swap',
+});
+
+const ibmPlexMono = IBM_Plex_Mono({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-ibm-plex-mono',
   display: 'swap',
 });
 
 export const metadata: Metadata = {
-  title: 'MYR to VND Exchange Rate Tracker & Multi-Horizon Historical Chart',
+  title: 'ForexSync — MYR/VND Spot Rate, Historical Chart & Remittance Desk',
   description:
-    'Track live Malaysian Ringgit to Vietnamese Dong exchange rates with interactive historical charts, two-way currency converter, and remittance market statistics.',
+    'Convert Malaysian Ringgit to Vietnamese Dong and 18+ regional currencies, inspect multi-horizon historical curves, compare indicative remittance spreads, and browse cross rates.',
   openGraph: {
-    title: 'MYR to VND Exchange Rate Tracker',
+    title: 'ForexSync — MYR/VND Spot Rate & Remittance Desk',
     description:
-      'Live rates, interactive historical charts, and instant converter between MYR and VND.',
+      'Spot converter, multi-horizon historical chart, indicative remittance comparison, and cross-currency matrix.',
     type: 'website',
   },
 };
@@ -32,11 +39,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html
       lang="en"
-      className={`${filsonSoft.variable} ${bodySans.variable}`}
+      className={`${spaceGrotesk.variable} ${plusJakarta.variable} ${ibmPlexMono.variable}`}
       suppressHydrationWarning
     >
       <body
-        className="font-sans antialiased bg-slate-50 text-slate-900 selection:bg-indigo-600 selection:text-white"
+        className="font-sans antialiased bg-[var(--canvas)] text-[var(--ink)] selection:bg-[var(--accent)] selection:text-white"
         suppressHydrationWarning
       >
         {children}
